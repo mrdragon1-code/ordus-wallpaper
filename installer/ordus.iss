@@ -24,6 +24,7 @@ WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 UninstallDisplayIcon={app}\{#AppExe}
+SetupIconFile=..\assets\ordus.ico
 ; Chiude l'app se e' in esecuzione e la riavvia a fine installazione.
 CloseApplications=force
 RestartApplications=yes
