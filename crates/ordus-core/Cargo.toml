@@ -1,0 +1,11 @@
+[package]
+name = "ordus-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+

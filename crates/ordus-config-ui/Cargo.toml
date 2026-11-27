@@ -1,0 +1,18 @@
+[package]
+name = "ordus-config-ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = "0.37.0"
+
+ordus-core = { path = "../ordus-core" }
+
+
+[[bin]]
+name = "ordus-config"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3.0.12"

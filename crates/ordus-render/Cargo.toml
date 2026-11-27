@@ -1,0 +1,14 @@
+[package]
+name = "ordus-render"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+log = "0.4.35"
+pollster = "1.0.3"
+raw-window-handle = "0.6.2"
+wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "wgsl", "std", "parking_lot"] }
+

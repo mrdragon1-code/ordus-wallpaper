@@ -1,0 +1,17 @@
+[package]
+name = "ordus-wallpaper"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+env_logger = "0.11.12"
+log = "0.4.35"
+ordus-render = { path = "../ordus-render" }
+ordus-desktop = { path = "../ordus-desktop" }
+tray-icon = "0.27.0"
+ordus-core = { path = "../ordus-core" }
+
+[build-dependencies]
+embed-resource = "3.0.12"
