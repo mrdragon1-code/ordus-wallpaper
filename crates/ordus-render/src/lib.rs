@@ -10,6 +10,28 @@ const UNIFORM_STRIDE: u64 = 256;
 
 const PRELUDE: &str = include_str!("../shaders/prelude.wgsl");
 const BLIT: &str = include_str!("../shaders/blit.wgsl");
+/// Shader che mostra la texture del frame corrente (foto, GIF, video) adattandola al monitor.
+const MEDIA_SHADER: &str = include_str!("../shaders/media.wgsl");
+
+/// Come l'immagine viene adattata al monitor (stessi valori usati in `media.wgsl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MediaFit {
+    Fill = 0,
+    Fit = 1,
+    Stretch = 2,
+    Center = 3,
+    Tile = 4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MediaParams {
+    image_size: [f32; 2],
+    fit: u32,
+    _pad: u32,
+    background: [f32; 4],
+}
 
 /// Handle nativi della finestra su cui disegnare.
 pub struct Target {
@@ -68,6 +90,46 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     scale: f32,
     offscreen: Option<Offscreen>,
+    media_layout: wgpu::BindGroupLayout,
+    media_sampler: wgpu::Sampler,
+    media_params: wgpu::Buffer,
+    media_texture: wgpu::Texture,
+    media_size: (u32, u32),
+    media_fit: MediaFit,
+    media_group: wgpu::BindGroup,
+}
+
+fn create_media_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("media"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // Non sRGB, come la surface: i valori passano senza conversioni di gamma.
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn create_media_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    texture: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+    params: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("media group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+        ],
+    })
 }
 
 fn pick_format(formats: &[wgpu::TextureFormat]) -> Result<wgpu::TextureFormat> {
@@ -156,9 +218,58 @@ impl Renderer {
                 }),
             }],
         });
+        // Gruppo 1: texture del frame corrente. È sempre collegato (all'inizio a una texture 1x1),
+        // ma gli shader che non lo dichiarano lo ignorano.
+        let media_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("media layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<MediaParams>() as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let media_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let media_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("media params"),
+            size: size_of::<MediaParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let media_texture = create_media_texture(&device, 1, 1);
+        let media_group = create_media_group(&device, &media_layout, &media_texture, &media_sampler, &media_params);
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wallpaper layout"),
-            bind_group_layouts: &[Some(&globals_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&media_layout)],
             immediate_size: 0,
         });
 
@@ -219,7 +330,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        Ok(Self {
+        let renderer = Self {
             surface,
             device,
             queue,
@@ -233,7 +344,68 @@ impl Renderer {
             sampler,
             scale: 1.0,
             offscreen: None,
-        })
+            media_layout,
+            media_sampler,
+            media_params,
+            media_texture,
+            media_size: (1, 1),
+            media_fit: MediaFit::Fill,
+            media_group,
+        };
+        renderer.write_media_params();
+        Ok(renderer)
+    }
+
+    fn write_media_params(&self) {
+        let params = MediaParams {
+            image_size: [self.media_size.0 as f32, self.media_size.1 as f32],
+            fit: self.media_fit as u32,
+            _pad: 0,
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        self.queue.write_buffer(&self.media_params, 0, bytemuck::bytes_of(&params));
+    }
+
+    /// Usa lo shader che mostra il frame caricato con `set_media`.
+    pub fn use_media_shader(&mut self) -> Result<()> {
+        self.set_shader(MEDIA_SHADER)
+    }
+
+    pub fn set_media_fit(&mut self, fit: MediaFit) {
+        if fit != self.media_fit {
+            self.media_fit = fit;
+            self.write_media_params();
+        }
+    }
+
+    /// Carica un frame RGBA (non premoltiplicato) come immagine corrente dello sfondo.
+    pub fn set_media(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max {
+            bail!("immagine di {width}x{height} pixel non supportata (massimo {max})");
+        }
+        if rgba.len() != width as usize * height as usize * 4 {
+            bail!("i dati dell'immagine non corrispondono a {width}x{height} pixel");
+        }
+        if (width, height) != self.media_size {
+            self.media_texture = create_media_texture(&self.device, width, height);
+            self.media_group =
+                create_media_group(&self.device, &self.media_layout, &self.media_texture, &self.media_sampler, &self.media_params);
+            self.media_size = (width, height);
+            self.write_media_params();
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.media_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        Ok(())
     }
 
     /// Dimensione attuale della surface.
@@ -253,11 +425,6 @@ impl Renderer {
     /// Frazione della risoluzione a cui disegnare (1.0 = piena risoluzione, senza passaggio di scala).
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale.clamp(0.1, 1.0);
-    }
-
-    /// `true` dopo il primo `set_shader` riuscito.
-    pub fn has_shader(&self) -> bool {
-        self.pipeline.is_some()
     }
 
     /// Compila lo shader dell'utente (che deve definire `shade`) e lo usa dal prossimo frame.
@@ -416,6 +583,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &self.media_group, &[]);
             for (i, rect) in rects.iter().enumerate() {
                 pass.set_viewport(rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32, 0.0, 1.0);
                 pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);

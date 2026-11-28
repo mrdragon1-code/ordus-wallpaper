@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/ordus-core", "crates/ordus-render", "crates/ordus-desktop", "crates/ordus-wallpaper", "crates/ordus-config-ui"]
+members = ["crates/ordus-core", "crates/ordus-media", "crates/ordus-render", "crates/ordus-desktop", "crates/ordus-wallpaper", "crates/ordus-config-ui", "crates/ordus-media"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 
 [profile.release]

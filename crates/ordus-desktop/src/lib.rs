@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
@@ -31,6 +31,9 @@ pub use autostart::set_autostart;
 pub use system::{Monitor, PowerWatcher, ScreenRect, SystemState, covered_monitors, monitors, system_state};
 
 const CLASS_NAME: windows::core::PCWSTR = w!("OrdusWallpaperWindow");
+const INSTANCE_MUTEX: windows::core::PCWSTR = w!("Local\\OrdusWallpaper");
+/// Diritto di accesso `SYNCHRONIZE`: basta per verificare che il mutex esista.
+const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
 
 /// Messaggio non documentato che chiede a Explorer di creare il WorkerW dietro le icone.
 const MSG_SPAWN_WORKERW: u32 = 0x052C;
@@ -61,12 +64,23 @@ impl Drop for InstanceGuard {
 
 /// `None` se un'altra istanza è già in esecuzione.
 pub fn acquire_single_instance() -> Result<Option<InstanceGuard>> {
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\OrdusWallpaper")) }.context("creazione del mutex")?;
+    let handle = unsafe { CreateMutexW(None, false, INSTANCE_MUTEX) }.context("creazione del mutex")?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         let _ = unsafe { CloseHandle(handle) };
         return Ok(None);
     }
     Ok(Some(InstanceGuard(handle)))
+}
+
+/// `true` se il processo dello sfondo è in esecuzione (controllato dalla finestra delle impostazioni).
+pub fn is_instance_running() -> bool {
+    match unsafe { OpenMutexW(SYNCHRONIZE, false, INSTANCE_MUTEX) } {
+        Ok(handle) => {
+            let _ = unsafe { CloseHandle(handle) };
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Da chiamare una sola volta all'avvio: coordinate in pixel fisici su ogni monitor.

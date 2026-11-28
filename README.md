@@ -1,16 +1,29 @@
 # Ordus Wallpaper
 
-Sfondi animati per Windows 11, scritti in Rust. Disegna shader WGSL leggeri con wgpu (DirectX 12) dietro le icone del desktop, con un consumo di CPU e GPU ridotto al minimo. Ispirato a [Lively Wallpaper](https://github.com/rocksdanister/lively).
+Sfondi animati per Windows 11, scritti in Rust: foto, GIF, video e shader WGSL leggeri, mostrati dietro le icone del desktop con wgpu (DirectX 12). Ha una libreria con miniature e una finestra di impostazioni. Ispirato per l'esperienza d'uso a [Lively Wallpaper](https://github.com/rocksdanister/lively): le idee sono quelle, il codice è scritto da zero (Lively è GPL-3.0, questo progetto è MIT).
 
-> **Stato: sviluppo iniziale.** L'aggancio dietro le icone è stato provato su Windows 11 24H2 (build 26300) con un monitor. Multi-monitor, monitor con DPI diversi e riavvio di Explorer sono implementati ma non ancora verificati.
+> **Stato: sviluppo iniziale.** L'aggancio dietro le icone è stato provato su Windows 11 24H2 (build 26300) con due monitor. DPI diversi tra i monitor e riavvio di Explorer sono implementati ma non verificati. Tray, pausa su schermo intero e batteria non sono stati provati in condizioni reali.
 
 ## Funzioni
 
-- Shader inclusi (Plasma, Onde, Brace) e shader personalizzati in WGSL.
-- Pausa automatica con app o giochi a schermo intero, finestre che coprono il desktop, sessione bloccata, schermo spento; a batteria dimezza i fotogrammi o ferma lo sfondo.
-- Fotogrammi al secondo e risoluzione di render configurabili.
-- Icona nell'area di notifica, finestra di impostazioni, avvio con Windows.
+- **Libreria**: aggiungi foto, GIF e video dal selettore di file o trascinandoli nella finestra; ricerca, filtri, miniature, rinomina, rimozione. I file originali non vengono copiati né toccati.
+- **Adattamento** per ogni sfondo: riempi, adatta, estendi, centra, affianca.
+- **Shader** inclusi (Plasma, Onde, Brace) e personalizzati in WGSL.
+- **Pausa automatica** con app o giochi a schermo intero, finestre che coprono il desktop (monitor per monitor), sessione bloccata, schermo spento; a batteria dimezza i fotogrammi o ferma lo sfondo. In pausa anche il decoder di GIF e video si ferma.
+- Fotogrammi al secondo e risoluzione di render configurabili, tray, avvio con Windows.
 - Si riaggancia da solo se Explorer viene riavviato.
+
+### Formati
+
+| Tipo | Formati | Note |
+|---|---|---|
+| Foto | PNG, JPEG, BMP, WebP | Ridotte alla risoluzione del monitor più grande, mai ingrandite |
+| GIF e WebP animati | GIF, WebP | Decodificati un fotogramma alla volta, in loop |
+| Video | MP4, M4V, MOV, WMV, AVI, MKV, WebM | Senza audio. Decodifica di Windows (Media Foundation): H.264 funziona sempre; HEVC, AV1 e VP9 richiedono le estensioni video dello Store e, se mancano, l'app mostra un errore chiaro |
+
+### Consumo
+
+Foto e shader pesano pochissimo (CPU vicina a 0). Il video è la parte costosa: su un video di prova a 1080p/30 fps il processo usa circa 0,3-0,5 core e 500 MB di RAM, perché Windows decodifica e converte ogni fotogramma anche quando se ne mostrano meno. Abbassare i fotogrammi al secondo alleggerisce poco; ottimizzarlo (decodifica NV12 senza conversione) è in programma.
 
 ## Compilare
 
@@ -18,15 +31,16 @@ Servono Rust (edizione 2024) e, con la toolchain GNU, un `windres` nel `PATH` (p
 
 ```powershell
 cargo build --release
+cargo test --workspace
 ```
 
-Gli eseguibili sono in `target/release`: `ordus-wallpaper.exe` (lo sfondo, con tray) e `ordus-config.exe` (impostazioni, si apre dalla tray). Per provare uno shader in una finestra normale: `ordus-wallpaper.exe --windowed`.
+Gli eseguibili sono in `target/release`: `ordus-wallpaper.exe` (lo sfondo, con tray) e `ordus-config.exe` (libreria e impostazioni, si apre dalla tray). Per provare uno sfondo in una finestra normale: `ordus-wallpaper.exe --windowed`.
 
 L'installer si crea con [Inno Setup](https://jrsoftware.org/isinfo.php): `iscc installer\ordus.iss`.
 
 ## Shader personalizzati
 
-Metti un file `.wgsl` in `%APPDATA%\Ordus\shaders` (il pulsante «Apri cartella» nelle impostazioni la apre) e sceglilo dall'elenco. Il file deve definire:
+Metti un file `.wgsl` in `%APPDATA%\Ordus\shaders` (il pulsante «Apri cartella» nelle impostazioni la apre) e sceglilo dalla libreria. Il file deve definire:
 
 ```wgsl
 fn shade(pixel: vec2<f32>) -> vec4<f32> {
@@ -42,10 +56,11 @@ fn shade(pixel: vec2<f32>) -> vec4<f32> {
 
 | Crate | Ruolo |
 |---|---|
-| `ordus-core` | Configurazione TOML, percorsi e shader inclusi |
-| `ordus-render` | Rendering con wgpu: un viewport per monitor, scala di render, cambio shader a caldo |
+| `ordus-core` | Configurazione TOML, formato della libreria, percorsi e shader inclusi |
+| `ordus-media` | Decodifica di foto, GIF e video (Media Foundation) su thread dedicati, miniature |
+| `ordus-render` | Rendering con wgpu: un viewport per monitor, texture dei frame, scala di render, cambio sorgente a caldo |
 | `ordus-desktop` | Win32: aggancio a Progman/WorkerW, monitor, stato del sistema, avvio automatico |
 | `ordus-wallpaper` | Processo residente con tray e politiche di pausa |
-| `ordus-config-ui` | Finestra di impostazioni (egui) |
+| `ordus-config-ui` | Libreria e impostazioni (egui) |
 
-La configurazione è in `%APPDATA%\Ordus\config.toml` e il log in `%APPDATA%\Ordus\ordus.log`.
+I dati sono in `%APPDATA%\Ordus`: `config.toml`, `library\<id>\ordus.json` con la miniatura, `shaders\` e il registro `ordus.log`.

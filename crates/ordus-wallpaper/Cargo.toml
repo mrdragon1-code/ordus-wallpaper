@@ -12,6 +12,7 @@ ordus-render = { path = "../ordus-render" }
 ordus-desktop = { path = "../ordus-desktop" }
 tray-icon = "0.27.0"
 ordus-core = { path = "../ordus-core" }
+ordus-media = { path = "../ordus-media" }
 
 [build-dependencies]
 embed-resource = "3.0.12"

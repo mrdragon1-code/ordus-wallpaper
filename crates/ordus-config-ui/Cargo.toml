@@ -5,9 +5,14 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
 eframe = "0.37.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 
 ordus-core = { path = "../ordus-core" }
+ordus-desktop = { path = "../ordus-desktop" }
+ordus-media = { path = "../ordus-media" }
+rfd = "0.18.0"
 
 
 [[bin]]

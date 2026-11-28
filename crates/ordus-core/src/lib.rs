@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_NAME: &str = "Ordus Wallpaper";
 
+pub mod library;
+
 /// Shader inclusi nell'eseguibile. Il contratto è lo stesso degli shader personalizzati:
 /// una funzione `shade(pixel: vec2<f32>) -> vec4<f32>`.
 pub struct BuiltinShader {
@@ -41,6 +43,8 @@ pub enum BatteryPolicy {
 pub struct Config {
     /// Id di uno shader incluso, oppure nome di un file `.wgsl` nella cartella degli shader.
     pub shader: String,
+    /// Id di uno sfondo della libreria (foto, GIF o video). Se vuoto si usa `shader`.
+    pub active: String,
     pub fps: u32,
     /// Frazione della risoluzione a cui disegnare (poi scalata a schermo intero).
     pub render_scale: f32,
@@ -55,6 +59,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             shader: DEFAULT_SHADER.to_owned(),
+            active: String::new(),
             fps: 30,
             render_scale: 1.0,
             paused: false,
