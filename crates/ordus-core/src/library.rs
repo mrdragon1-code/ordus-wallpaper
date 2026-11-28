@@ -151,7 +151,7 @@ impl LibraryItem {
         let dir = self.dir()?;
         fs::create_dir_all(&dir).with_context(|| format!("creazione di {}", dir.display()))?;
         let path = dir.join(INFO_FILE);
-        let tmp = dir.join("ordus.json.tmp");
+        let tmp = dir.join(format!("ordus.json.{}.{}.tmp", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
         let text = serde_json::to_string_pretty(self).context("serializzazione dello sfondo")?;
         fs::write(&tmp, text).with_context(|| format!("scrittura di {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("scrittura di {}", path.display()))
@@ -175,10 +175,17 @@ pub fn library_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Nomi che Windows riserva ai dispositivi: non si possono usare come nome di cartella.
+fn is_reserved_name(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    matches!(id.as_str(), "con" | "prn" | "aux" | "nul")
+        || (id.len() == 4 && (id.starts_with("com") || id.starts_with("lpt")) && id.as_bytes()[3].is_ascii_digit())
+}
+
 fn item_dir(id: &str) -> Result<PathBuf> {
     // L'id diventa un nome di cartella: niente separatori né componenti speciali.
     anyhow::ensure!(
-        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !is_reserved_name(id),
         "id dello sfondo non valido: {id}"
     );
     Ok(library_dir()?.join(id))
@@ -239,6 +246,10 @@ mod tests {
         assert!(item_dir("a/b").is_err());
         assert!(item_dir("").is_err());
         assert!(item_dir("a\\b").is_err());
+        for reserved in ["con", "NUL", "Aux", "com1", "LPT9"] {
+            assert!(item_dir(reserved).is_err(), "{reserved}");
+        }
+        assert!(item_dir("com").is_ok() && item_dir("console").is_ok());
     }
 
     #[test]

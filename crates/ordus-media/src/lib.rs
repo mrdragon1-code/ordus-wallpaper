@@ -24,6 +24,9 @@ pub const THUMBNAIL_SIZE: (u32, u32) = (320, 180);
 /// Molte GIF dichiarano ritardi minimi (0 o 10 ms) che i browser trattano come 100 ms: facciamo lo stesso.
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
+/// Errori consecutivi tollerati su un'animazione che aveva già girato bene, e attesa tra un tentativo e l'altro.
+const MAX_STRIKES: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Immagine RGBA a 8 bit per canale, non premoltiplicata.
 pub struct Frame {
@@ -228,26 +231,49 @@ fn frame_delay(delay: image::Delay) -> Duration {
     if delay < MIN_FRAME_DELAY { DEFAULT_FRAME_DELAY } else { delay }
 }
 
+/// Un giro dell'animazione. `None` se il player è stato fermato, altrimenti il numero di fotogrammi mostrati.
+fn play_once(path: &Path, webp: bool, max_size: (u32, u32), shared: &Shared) -> Result<Option<usize>> {
+    let mut shown = 0usize;
+    for frame in animation_frames(path, webp)? {
+        let frame = frame.context("decodifica di un fotogramma")?;
+        let delay = frame_delay(frame.delay());
+        let image = fit_frame(frame.into_buffer(), max_size);
+        if !shared.publish(Frame { width: image.width(), height: image.height(), rgba: image.into_raw() }) {
+            return Ok(None);
+        }
+        shown += 1;
+        if !shared.sleep(delay) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(shown))
+}
+
 /// Decodifica una GIF o un WebP animato un fotogramma alla volta, in loop. Non tiene mai in memoria
 /// l'intera animazione: un frame 1080p pesa 8 MB e una GIF lunga ne ha centinaia.
 fn run_animation(path: &Path, webp: bool, max_size: (u32, u32), shared: &Shared) -> Result<()> {
+    let mut completed_loops = 0u32;
+    let mut strikes = 0u32;
     loop {
-        let mut shown = 0usize;
-        for frame in animation_frames(path, webp)? {
-            let frame = frame.context("decodifica di un fotogramma")?;
-            let delay = frame_delay(frame.delay());
-            let image = fit_frame(frame.into_buffer(), max_size);
-            if !shared.publish(Frame { width: image.width(), height: image.height(), rgba: image.into_raw() }) {
-                return Ok(());
+        match play_once(path, webp, max_size, shared) {
+            Ok(None) => return Ok(()),
+            // Un'animazione con un solo fotogramma è un'immagine fissa: inutile ripeterla.
+            Ok(Some(shown)) if shown <= 1 => return Ok(()),
+            Ok(Some(_)) => {
+                completed_loops += 1;
+                strikes = 0;
             }
-            shown += 1;
-            if !shared.sleep(delay) {
-                return Ok(());
+            Err(err) => {
+                // Se l'animazione è già girata bene almeno una volta, un errore isolato (disco lento, file
+                // toccato un istante) non deve fermare lo sfondo: si riprova prima di arrendersi.
+                strikes += 1;
+                if completed_loops == 0 || strikes > MAX_STRIKES {
+                    return Err(err);
+                }
+                if !shared.sleep(RETRY_DELAY) {
+                    return Ok(());
+                }
             }
-        }
-        // Un'animazione con un solo fotogramma è un'immagine fissa: inutile ripeterla.
-        if shown <= 1 {
-            return Ok(());
         }
     }
 }

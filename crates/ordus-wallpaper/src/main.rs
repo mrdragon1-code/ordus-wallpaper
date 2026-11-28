@@ -26,6 +26,8 @@ const PAUSED_WAIT: Duration = Duration::from_millis(500);
 const STATIC_FRAME_TIME: Duration = Duration::from_secs(1);
 /// Ogni quanto si controlla se la decodifica ha prodotto il primo frame.
 const LOADING_POLL: Duration = Duration::from_millis(30);
+/// Ogni quanto si riprova a caricare uno sfondo il cui file mancava (disco esterno o di rete non ancora collegato).
+const MEDIA_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// Risoluzione massima quando non si riesce a leggere quella dei monitor.
 const DEFAULT_MAX_MEDIA_SIZE: (u32, u32) = (3840, 2160);
 const REATTACH_DELAY: Duration = Duration::from_secs(1);
@@ -93,6 +95,8 @@ struct App {
     item_mtime: Option<SystemTime>,
     /// `true` finché il player non ha prodotto il primo frame: nel frattempo resta visibile l'immagine precedente.
     waiting_for_frame: bool,
+    /// Quando riprovare a caricare lo sfondo scelto, se all'ultimo tentativo il suo file non c'era.
+    retry_media_at: Option<Instant>,
 }
 
 impl App {
@@ -220,7 +224,10 @@ impl App {
             log::debug!("sfondo {id}: {err:#}");
             anyhow::anyhow!("lo sfondo scelto non è più nella libreria")
         })?;
-        anyhow::ensure!(item.source_exists(), "file mancante: {}", item.path.display());
+        if !item.source_exists() {
+            self.retry_media_at = Some(Instant::now() + MEDIA_RETRY_INTERVAL);
+            anyhow::bail!("file mancante: {}", item.path.display());
+        }
         renderer.use_media_shader().context("shader dei contenuti")?;
         renderer.set_media_fit(media_fit(item.fit));
         self.player = Some(Player::open(&item.path, item.kind, max_media_size())?);
@@ -233,6 +240,15 @@ impl App {
         shader_source(id)
             .and_then(|source| renderer.set_shader(&source))
             .with_context(|| format!("shader {id}"))
+    }
+
+    /// Riprova a caricare lo sfondo scelto se all'ultimo tentativo il suo file non c'era.
+    fn retry_media_if_due(&mut self, renderer: &mut Renderer) {
+        if self.retry_media_at.is_some_and(|at| Instant::now() >= at) {
+            self.retry_media_at = None;
+            let config = self.config.clone();
+            self.sync_source(renderer, &config);
+        }
     }
 
     /// Se i metadati dello sfondo attivo sono cambiati (adattamento, file), lo si ricarica.
@@ -277,6 +293,7 @@ impl App {
     fn release_media(&mut self) {
         self.player = None;
         self.waiting_for_frame = false;
+        self.retry_media_at = None;
         self.loaded = Loaded::Nothing;
     }
 
@@ -435,6 +452,7 @@ fn run_session(window: &Window, app: &mut App, windowed: bool) -> Result<Outcome
             last_poll = Instant::now();
             app.reload_config_if_changed(&mut renderer);
             app.reload_media_if_changed(&mut renderer);
+            app.retry_media_if_due(&mut renderer);
             if !windowed {
                 env = Environment::poll();
             }
@@ -547,6 +565,7 @@ fn main() -> Result<()> {
         player: None,
         item_mtime: None,
         waiting_for_frame: false,
+        retry_media_at: None,
     };
 
     if windowed {

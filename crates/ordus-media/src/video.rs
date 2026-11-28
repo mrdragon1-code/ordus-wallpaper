@@ -1,6 +1,7 @@
 //! Decodifica video con Media Foundation, già presente in Windows: nessuna DLL da distribuire.
-//! Il lettore restituisce frame RGBA già ridotti alla dimensione richiesta, senza audio.
+//! Il lettore restituisce frame RGBA già ruotati (se il file lo richiede) e ridotti alla dimensione richiesta, senza audio.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -9,10 +10,11 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::RgbaImage;
 use windows::Win32::Media::MediaFoundation::{
-    IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
-    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_RGB32,
+    IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFVideoArea, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -25,6 +27,11 @@ const MAX_LAG: Duration = Duration::from_millis(250);
 /// Per la miniatura si prende il frame a circa un secondo, per saltare eventuali schermate nere iniziali.
 const THUMBNAIL_POSITION: Duration = Duration::from_secs(1);
 const THUMBNAIL_MAX_FRAMES: usize = 90;
+/// Errori di lettura consecutivi tollerati (ripartendo dall'inizio) prima di arrendersi.
+const MAX_STRIKES: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Durata assunta per l'ultimo frame quando non si può ricavare dai timestamp.
+const DEFAULT_FRAME_DURATION: Duration = Duration::from_millis(33);
 
 /// Tiene attivi COM e Media Foundation sul thread corrente finché esiste.
 struct MfSession;
@@ -62,10 +69,37 @@ fn unsupported(err: &windows::core::Error) -> anyhow::Error {
     )
 }
 
+/// Ruota in senso orario di `degrees` (90, 180 o 270) un'immagine RGBA `width` x `height`.
+/// Con 90 e 270 il risultato è `height` x `width`.
+fn rotate_rgba(src: &[u8], width: usize, height: usize, degrees: u32, dst: &mut Vec<u8>) {
+    dst.resize(width * height * 4, 0);
+    let (src_pixels, _) = src.as_chunks::<4>();
+    let (dst_pixels, _) = dst.as_chunks_mut::<4>();
+    for y in 0..height {
+        for x in 0..width {
+            let target = match degrees {
+                90 => x * height + (height - 1 - y),
+                180 => (height - 1 - y) * width + (width - 1 - x),
+                270 => (width - 1 - x) * height + y,
+                _ => y * width + x,
+            };
+            dst_pixels[target] = src_pixels[y * width + x];
+        }
+    }
+}
+
+/// Esito della lettura di un campione dal file.
+pub enum Next {
+    Frame { timestamp: Duration, sample: IMFSample },
+    EndOfStream,
+    /// Nessun frame in questa lettura (per esempio un buco nel flusso): basta riprovare.
+    Skipped,
+}
+
+/// Esito di `VideoReader::read`, che legge e converte in un colpo solo.
 pub enum Read {
     Frame { timestamp: Duration },
     EndOfStream,
-    /// Nessun frame in questa lettura (per esempio un buco nel flusso): basta riprovare.
     Skipped,
 }
 
@@ -76,15 +110,19 @@ pub struct VideoReader {
     height: u32,
     /// Parte visibile del frame decodificato: (x, y, larghezza, altezza).
     crop: (u32, u32, u32, u32),
-    /// Dimensione dei frame restituiti: la parte visibile, ridotta per stare in `max_size`.
+    /// Rotazione oraria da applicare per mostrare il video dritto: 0, 90, 180 o 270 gradi.
+    rotation: u32,
+    /// Dimensione dei frame restituiti: la parte visibile, ruotata e ridotta per stare in `max_size`.
     out_size: (u32, u32),
     max_size: (u32, u32),
     /// Byte per riga nel buffer, in valore assoluto.
     stride: usize,
     /// Le righe sono in ordine inverso (dal basso verso l'alto): vale per l'RGB in memoria di sistema.
     bottom_up: bool,
-    /// Frame decodificato a piena dimensione, quando va ridotto.
+    /// Frame decodificato a piena dimensione, prima di ruotarlo o ridurlo.
     scratch: Vec<u8>,
+    /// Frame ruotato, quando va anche ridotto.
+    scratch_turned: Vec<u8>,
     resizer: Resizer,
     // Dichiarata per ultima: viene rilasciata dopo il lettore, prima di spegnere Media Foundation.
     _session: MfSession,
@@ -95,14 +133,16 @@ impl VideoReader {
     pub fn open(path: &Path, max_size: (u32, u32)) -> Result<Self> {
         let session = MfSession::start()?;
         let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let reader = unsafe {
+        let (reader, rotation) = unsafe {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 1).context("attributi del lettore")?;
             let attributes = attributes.context("attributi del lettore")?;
             // Conversione dei colori in RGB32 a carico di Windows. Il ridimensionamento no: il convertitore
             // non lo fa e, se gli si chiede una dimensione diversa, restituisce frame con righe di riempimento.
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).context("attributi del lettore")?;
-            let url = HSTRING::from(path.to_string_lossy().as_ref());
+            // Il percorso passa come UTF-16 puro: la conversione in stringa UTF-8 rovinerebbe i nomi non Unicode.
+            let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            let url = HSTRING::from_wide(&wide);
             let reader = MFCreateSourceReaderFromURL(&url, &attributes).map_err(|err| unsupported(&err))?;
 
             // Solo il video: l'audio non viene decodificato.
@@ -111,12 +151,17 @@ impl VideoReader {
 
             let native = reader.GetNativeMediaType(video, 0).map_err(|err| unsupported(&err))?;
             let native_size = native.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|err| unsupported(&err))?;
+            // I video girati con il telefono in verticale sono salvati orizzontali con un'etichetta di
+            // rotazione, che indica di quanto il contenuto è stato ruotato in senso antiorario. Il lettore
+            // non la applica: per mostrarlo dritto si ruota in senso orario di altrettanto.
+            let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).map_or(0, |value| value % 360);
+            let rotation = if matches!(rotation, 90 | 180 | 270) { rotation } else { 0 };
             let target = MFCreateMediaType().context("tipo di uscita")?;
             target.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).context("tipo di uscita")?;
             target.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).context("tipo di uscita")?;
             target.SetUINT64(&MF_MT_FRAME_SIZE, native_size).context("tipo di uscita")?;
             reader.SetCurrentMediaType(video, None, &target).map_err(|err| unsupported(&err))?;
-            reader
+            (reader, rotation)
         };
 
         let mut this = Self {
@@ -124,11 +169,13 @@ impl VideoReader {
             width: 0,
             height: 0,
             crop: (0, 0, 0, 0),
+            rotation,
             out_size: (0, 0),
             max_size,
             stride: 0,
             bottom_up: false,
             scratch: Vec::new(),
+            scratch_turned: Vec::new(),
             resizer: Resizer::new(),
             _session: session,
         };
@@ -136,9 +183,15 @@ impl VideoReader {
         Ok(this)
     }
 
-    /// Dimensione dei frame restituiti da `read`.
+    /// Dimensione dei frame restituiti.
     pub fn size(&self) -> (u32, u32) {
         self.out_size
+    }
+
+    /// Dimensione della parte visibile dopo l'eventuale rotazione, prima della riduzione.
+    fn turned_size(&self) -> (u32, u32) {
+        let (_, _, width, height) = self.crop;
+        if matches!(self.rotation, 90 | 270) { (height, width) } else { (width, height) }
     }
 
     /// Rilegge dimensione e organizzazione delle righe del formato di uscita corrente.
@@ -166,12 +219,12 @@ impl VideoReader {
             self.crop = aperture.unwrap_or((0, 0, width, height));
         }
         anyhow::ensure!(self.width > 0 && self.height > 0, "dimensioni del video non valide");
-        self.out_size = fit_size((self.crop.2, self.crop.3), self.max_size);
+        self.out_size = fit_size(self.turned_size(), self.max_size);
         Ok(())
     }
 
-    /// Legge il prossimo frame e lo converte in RGBA dentro `out` (il buffer viene riusato).
-    pub fn read(&mut self, out: &mut Vec<u8>) -> Result<Read> {
+    /// Legge il prossimo campione dal file, senza convertirlo: serve per decidere se mostrarlo.
+    pub fn next_sample(&mut self) -> Result<Next> {
         let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let mut flags = 0u32;
         let mut timestamp = 0i64;
@@ -183,13 +236,19 @@ impl VideoReader {
         }
         let flags = flags as i32;
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
-            return Ok(Read::EndOfStream);
+            return Ok(Next::EndOfStream);
         }
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 {
             self.refresh_format()?;
         }
-        let Some(sample) = sample else { return Ok(Read::Skipped) };
+        Ok(match sample {
+            Some(sample) => Next::Frame { timestamp: Duration::from_nanos(timestamp.max(0) as u64 * 100), sample },
+            None => Next::Skipped,
+        })
+    }
 
+    /// Converte un campione in RGBA dentro `out` (il buffer viene riusato), ruotandolo e riducendolo se serve.
+    pub fn convert_sample(&mut self, sample: &IMFSample, out: &mut Vec<u8>) -> Result<()> {
         unsafe {
             let buffer = sample.ConvertToContiguousBuffer().context("buffer del fotogramma")?;
             let mut data = std::ptr::null_mut();
@@ -198,30 +257,70 @@ impl VideoReader {
             let source = std::slice::from_raw_parts(data, length as usize);
             let result = self.convert(source, out);
             let _ = buffer.Unlock();
-            result?;
+            result
         }
-        Ok(Read::Frame { timestamp: Duration::from_nanos(timestamp.max(0) as u64 * 100) })
     }
 
-    /// Porta il buffer del decoder in `out` come RGBA della dimensione di uscita, riducendolo se serve.
+    /// Legge il prossimo frame e lo converte in un colpo solo.
+    pub fn read(&mut self, out: &mut Vec<u8>) -> Result<Read> {
+        match self.next_sample()? {
+            Next::EndOfStream => Ok(Read::EndOfStream),
+            Next::Skipped => Ok(Read::Skipped),
+            Next::Frame { timestamp, sample } => {
+                self.convert_sample(&sample, out)?;
+                Ok(Read::Frame { timestamp })
+            }
+        }
+    }
+
+    /// Porta il buffer del decoder in `out` come RGBA della dimensione di uscita.
     fn convert(&mut self, source: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let (_, _, visible_width, visible_height) = self.crop;
-        if self.out_size == (visible_width, visible_height) {
+        let rotate = self.rotation != 0;
+        let scale = self.out_size != self.turned_size();
+        if !rotate && !scale {
             return self.copy_rgba(source, out);
         }
-        // Il decoder non sa ridurre: si converte a piena dimensione e si riduce con un ridimensionatore SIMD.
         let mut full = std::mem::take(&mut self.scratch);
-        let result = self.copy_rgba(source, &mut full).and_then(|()| {
-            let (width, height) = self.out_size;
-            out.resize(width as usize * height as usize * 4, 0);
-            let from = ImageRef::new(visible_width, visible_height, &full, PixelType::U8x4).context("frame di partenza")?;
-            let mut to = Image::from_slice_u8(width, height, out, PixelType::U8x4).context("frame ridotto")?;
-            // L'alfa è sempre opaca: niente premoltiplicazione.
-            let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
-            self.resizer.resize(&from, &mut to, &options).context("riduzione del fotogramma")
-        });
+        let mut turned = std::mem::take(&mut self.scratch_turned);
+        let result = self.convert_stages(source, &mut full, &mut turned, out, rotate, scale);
         self.scratch = full;
+        self.scratch_turned = turned;
         result
+    }
+
+    fn convert_stages(
+        &mut self,
+        source: &[u8],
+        full: &mut Vec<u8>,
+        turned: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+        rotate: bool,
+        scale: bool,
+    ) -> Result<()> {
+        let (width, height) = {
+            let (_, _, width, height) = self.crop;
+            (width, height)
+        };
+        self.copy_rgba(source, full)?;
+        if rotate && !scale {
+            // Senza riduzione la rotazione scrive direttamente nel risultato.
+            rotate_rgba(full, width as usize, height as usize, self.rotation, out);
+            return Ok(());
+        }
+        let (stage, stage_size): (&[u8], (u32, u32)) = if rotate {
+            rotate_rgba(full, width as usize, height as usize, self.rotation, turned);
+            (turned, self.turned_size())
+        } else {
+            (full, (width, height))
+        };
+        // Il decoder non sa ridurre: si riduce con un ridimensionatore SIMD.
+        let (out_width, out_height) = self.out_size;
+        out.resize(out_width as usize * out_height as usize * 4, 0);
+        let from = ImageRef::new(stage_size.0, stage_size.1, stage, PixelType::U8x4).context("frame di partenza")?;
+        let mut to = Image::from_slice_u8(out_width, out_height, out, PixelType::U8x4).context("frame ridotto")?;
+        // L'alfa è sempre opaca: niente premoltiplicazione.
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+        self.resizer.resize(&from, &mut to, &options).context("riduzione del fotogramma")
     }
 
     /// Converte la parte visibile di un buffer BGRX in RGBA con le righe nell'ordine giusto,
@@ -263,46 +362,85 @@ pub fn run_video(path: &Path, max_size: (u32, u32), shared: &Shared) -> Result<(
     let mut clock: Option<(Instant, Duration)> = None;
     let mut last_published: Option<Instant> = None;
     let mut frames_since_rewind = 0usize;
+    let mut previous_timestamp: Option<Duration> = None;
+    let mut frame_duration = DEFAULT_FRAME_DURATION;
+    let mut strikes = 0u32;
 
     loop {
         // In pausa il thread resta qui, senza decodificare.
         if !shared.sleep(Duration::ZERO) {
             return Ok(());
         }
-        let mut rgba = shared.take_spare();
-        match reader.read(&mut rgba)? {
-            Read::EndOfStream => {
+        let (timestamp, sample) = match reader.next_sample() {
+            Ok(Next::Frame { timestamp, sample }) => (timestamp, sample),
+            Ok(Next::Skipped) => continue,
+            Ok(Next::EndOfStream) => {
                 anyhow::ensure!(frames_since_rewind > 0, "il video non contiene fotogrammi");
+                // L'ultimo frame dura quanto gli altri: senza questa attesa il loop sarebbe più corto del video.
+                if !shared.sleep(frame_duration.min(Duration::from_millis(500))) {
+                    return Ok(());
+                }
                 reader.rewind()?;
                 clock = None;
                 frames_since_rewind = 0;
+                previous_timestamp = None;
+                continue;
             }
-            Read::Skipped => shared.recycle(rgba),
-            Read::Frame { timestamp } => {
-                frames_since_rewind += 1;
-                let now = Instant::now();
-                let (start, first) = *clock.get_or_insert((now, timestamp));
-                let due = start + timestamp.saturating_sub(first);
-                if due > now {
-                    if !shared.sleep(due - now) {
-                        return Ok(());
-                    }
-                } else if now - due > MAX_LAG {
-                    clock = Some((now, timestamp));
+            Err(err) => {
+                // Un errore isolato non deve fermare lo sfondo: si riparte dall'inizio, poi ci si arrende.
+                strikes += 1;
+                if strikes > MAX_STRIKES {
+                    return Err(err);
                 }
+                if !shared.sleep(RETRY_DELAY) {
+                    return Ok(());
+                }
+                reader.rewind().ok();
+                clock = None;
+                frames_since_rewind = 0;
+                previous_timestamp = None;
+                continue;
+            }
+        };
 
-                // Se il video ha più fotogrammi al secondo di quelli richiesti, i frame in eccesso si scartano.
-                // Il confronto ha un 10% di tolleranza: senza, il ritardo variabile dello sleep farebbe
-                // scartare frame a caso quando il limite coincide con il ritmo del video.
-                let wanted = last_published.is_none_or(|t| t.elapsed() >= shared.min_frame_interval().mul_f64(0.9));
-                if wanted {
-                    last_published = Some(Instant::now());
-                    let (width, height) = reader.size();
-                    if !shared.publish(Frame { width, height, rgba }) {
-                        return Ok(());
-                    }
-                } else {
-                    shared.recycle(rgba);
+        frames_since_rewind += 1;
+        if let Some(previous) = previous_timestamp.filter(|previous| timestamp > *previous) {
+            frame_duration = timestamp - previous;
+        }
+        previous_timestamp = Some(timestamp);
+
+        let now = Instant::now();
+        let (start, first) = *clock.get_or_insert((now, timestamp));
+        let due = start + timestamp.saturating_sub(first);
+        if due > now {
+            if !shared.sleep(due - now) {
+                return Ok(());
+            }
+        } else if now - due > MAX_LAG {
+            clock = Some((now, timestamp));
+        }
+
+        // Se il video ha più fotogrammi al secondo di quelli richiesti, i frame in eccesso si scartano
+        // senza nemmeno convertirli. Il confronto ha un 10% di tolleranza: senza, il ritardo variabile
+        // dello sleep farebbe scartare frame a caso quando il limite coincide con il ritmo del video.
+        let wanted = last_published.is_none_or(|t| t.elapsed() >= shared.min_frame_interval().mul_f64(0.9));
+        if !wanted {
+            continue;
+        }
+        let mut rgba = shared.take_spare();
+        match reader.convert_sample(&sample, &mut rgba) {
+            Ok(()) => {
+                strikes = 0;
+                last_published = Some(Instant::now());
+                let (width, height) = reader.size();
+                if !shared.publish(Frame { width, height, rgba }) {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                strikes += 1;
+                if strikes > MAX_STRIKES {
+                    return Err(err);
                 }
             }
         }
@@ -474,5 +612,21 @@ pub(crate) mod tests {
         let err = VideoReader::open(&path, (100, 100)).err().expect("il file non è un video");
         std::fs::remove_file(path).unwrap();
         assert!(format!("{err:#}").contains("Windows non riesce ad aprire"), "{err:#}");
+    }
+
+    #[test]
+    fn rotate_rgba_turns_clockwise() {
+        // Immagine 3x2: riga alta A B C, riga bassa D E F (un pixel per lettera, canale rosso).
+        let pixel = |v: u8| [v, 0, 0, 255];
+        let src: Vec<u8> = b"ABCDEF".iter().copied().flat_map(pixel).collect();
+        let red = |image: &[u8]| image.as_chunks::<4>().0.iter().map(|p| p[0] as char).collect::<String>();
+        let mut out = Vec::new();
+
+        rotate_rgba(&src, 3, 2, 90, &mut out);
+        assert_eq!(red(&out), "DAEBFC", "90 gradi orari: 2 colonne, 3 righe");
+        rotate_rgba(&src, 3, 2, 180, &mut out);
+        assert_eq!(red(&out), "FEDCBA");
+        rotate_rgba(&src, 3, 2, 270, &mut out);
+        assert_eq!(red(&out), "CFBEAD", "270 gradi orari = 90 antiorari");
     }
 }

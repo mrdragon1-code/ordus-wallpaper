@@ -35,10 +35,10 @@ impl Importer {
 
     /// Avvia l'importazione di `paths`. I file già presenti in `existing` vengono segnalati e saltati.
     pub fn start(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, existing: &HashSet<PathBuf>) {
-        let mut seen = existing.clone();
+        let mut seen: HashSet<String> = existing.iter().map(|path| path_key(path)).collect();
         let mut to_import = Vec::new();
         for path in paths {
-            if seen.insert(path.clone()) {
+            if seen.insert(path_key(&path)) {
                 to_import.push(path);
             } else {
                 let _ = self.sender.send(ImportEvent::Failed { name: file_name(&path), reason: "è già nella libreria".into() });
@@ -73,6 +73,12 @@ impl Importer {
         self.pending = self.pending.saturating_sub(events.len());
         events
     }
+}
+
+/// Chiave per riconoscere lo stesso file: Windows non distingue maiuscole e minuscole e accetta sia la barra
+/// normale sia quella rovesciata.
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase().replace('/', "\\")
 }
 
 fn file_name(path: &Path) -> String {
@@ -124,6 +130,7 @@ mod tests {
         fs::write(&video, "x").unwrap();
         assert!(format!("{:#}", import_one(&video).unwrap_err()).contains("Windows non riesce ad aprire"));
         assert!(import_one(&root.join("assente.png")).is_err());
+        assert_eq!(path_key(Path::new("C:/Foto/Mare.PNG")), path_key(Path::new("c:\\foto\\mare.png")));
         // Nessuna cartella a metà dopo un'importazione fallita.
         assert_eq!(ordus_core::library::load_all().len(), 1);
 

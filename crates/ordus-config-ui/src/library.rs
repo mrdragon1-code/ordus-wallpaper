@@ -119,6 +119,8 @@ pub struct LibraryView {
     /// Il pulsante «Rimuovi» chiede una seconda pressione per confermare.
     confirm_remove: bool,
     title_buffer: String,
+    /// Titolo che aveva lo sfondo quando si è aperto il campo del nome: serve a capire se è stato modificato.
+    title_original: String,
     title_for: Option<String>,
 }
 
@@ -130,6 +132,7 @@ impl Default for LibraryView {
             selected: None,
             confirm_remove: false,
             title_buffer: String::new(),
+            title_original: String::new(),
             title_for: None,
         }
     }
@@ -159,6 +162,17 @@ impl LibraryView {
         // Se la voce selezionata è sparita (rimossa altrove) si chiude il pannello.
         if self.selected.as_ref().is_some_and(|key| !entries.iter().any(|e| e.key() == *key)) {
             self.clear_selection();
+        }
+        // Se si passa a un'altra voce (o si chiude il pannello) mentre il nome era in modifica, la modifica
+        // non va persa: si salva per la voce precedente, se esiste ancora.
+        if let Some(previous) = self.title_for.clone()
+            && self.selected.as_deref() != Some(previous.as_str())
+        {
+            let title = self.title_buffer.trim();
+            if !title.is_empty() && title != self.title_original && entries.iter().any(|e| e.key() == previous) {
+                actions.push(Action::Rename { id: previous, title: title.to_owned() });
+            }
+            self.title_for = None;
         }
         let selected = self.selected.as_ref().and_then(|key| entries.iter().find(|e| e.key() == *key));
 
@@ -270,11 +284,13 @@ impl LibraryView {
                 if self.title_for.as_deref() != Some(item.id.as_str()) {
                     self.title_for = Some(item.id.clone());
                     self.title_buffer = item.title.clone();
+                    self.title_original = item.title.clone();
                 }
                 ui.label(RichText::new("Nome").color(theme::TEXT_DIM));
                 let response = ui.add(TextEdit::singleline(&mut self.title_buffer).desired_width(f32::INFINITY));
                 let title = self.title_buffer.trim();
                 if response.lost_focus() && !title.is_empty() && title != item.title {
+                    self.title_original = title.to_owned();
                     actions.push(Action::Rename { id: item.id.clone(), title: title.to_owned() });
                 }
 

@@ -21,6 +21,8 @@ Sfondi animati per Windows 11, scritti in Rust: foto, GIF, video e shader WGSL l
 | GIF e WebP animati | GIF, WebP | Decodificati un fotogramma alla volta, in loop |
 | Video | MP4, M4V, MOV, WMV, AVI, MKV, WebM | Senza audio. Decodifica di Windows (Media Foundation): H.264 funziona sempre; HEVC, AV1 e VP9 richiedono le estensioni video dello Store e, se mancano, l'app mostra un errore chiaro |
 
+I video girati in verticale con il telefono vengono ruotati in base all'etichetta di rotazione del file (la direzione è ricavata dalla documentazione Microsoft, ma non è stata provata con un file reale). Pixel non quadrati e video interlacciati non sono gestiti. Se il file di uno sfondo non è raggiungibile (disco esterno o di rete), l'app mostra uno shader e riprova a caricarlo ogni 15 secondi.
+
 ### Consumo
 
 Foto e shader pesano pochissimo (CPU vicina a 0). Il video è la parte costosa: su un video di prova a 1080p/30 fps il processo usa circa 0,3-0,5 core e 500 MB di RAM, perché Windows decodifica e converte ogni fotogramma anche quando se ne mostrano meno. Abbassare i fotogrammi al secondo alleggerisce poco; ottimizzarlo (decodifica NV12 senza conversione) è in programma.
